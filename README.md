@@ -52,3 +52,7 @@ The parameters and the corresponding options are:
 - `work_dir`: Directory to store checkpoints, metrics, and TensorBoard logs.
 - `act_fun`: Activation function used by ResNet-18. Options: `ReLU`, `LeakyReLU`, `PReLU`, `soc_2dim` (2-dimensional cone projection along channels), `soc_2dim_leaky` (leaky 2-dimensional cone projection along channels), `soc` (3-dimensional cone projection along channels).
 - `angle_tan`: Initial tangent value of the cone's half-apex angle (default `0.84`, corresponding to $\tan(40^\circ) \approx 0.84$). Only used for `soc_2dim`, `soc_2dim_leaky`, and `soc`.
+
+## Acknowledgements
+The ResNet implementation on CIFAR-10 is adapted from [kuangliu/pytorch-cifar](https://github.com/kuangliu/pytorch-cifar).
+
