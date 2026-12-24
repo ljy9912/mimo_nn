@@ -2,12 +2,13 @@ import os
 import sys
 import time
 import math
+import shutil
 import torch
 import random
 import numpy as np
 import torch.nn as nn
 import torch.nn.init as init
-from cone_projection import soc_with_angle
+from cone_projection import soc
 
 def reproduc(seed):
     """Make experiments reproducible
@@ -33,11 +34,16 @@ class mymodel(nn.Module):
         if act_fun == 'ReLU':
             self.act_fun = nn.ReLU()
         elif act_fun == 'soc_2dim':
-            self.act_fun = soc_with_angle(cone_dim=2)
+            # Learnable 2D cone projection, initialized at tan(50 deg) ≈ 1.19
+            self.act_fun = soc(angle_tan=1.19, cone_dim=2)
         elif act_fun == 'PReLU':
             self.act_fun = nn.PReLU()
         elif act_fun == 'LeakyReLU':
             self.act_fun = nn.LeakyReLU()
+        else:
+            raise ValueError(
+                "Activation not implemented! Please choose from ReLU, LeakyReLU, PReLU, soc_2dim."
+            )
 
     def forward(self, x):
         x = self.fc1(x)
@@ -64,20 +70,19 @@ def init_params(net):
     '''Init layer parameters.'''
     for m in net.modules():
         if isinstance(m, nn.Conv2d):
-            init.kaiming_normal(m.weight, mode='fan_out')
-            if m.bias:
-                init.constant(m.bias, 0)
+            init.kaiming_normal_(m.weight, mode='fan_out')
+            if m.bias is not None:
+                init.constant_(m.bias, 0)
         elif isinstance(m, nn.BatchNorm2d):
-            init.constant(m.weight, 1)
-            init.constant(m.bias, 0)
+            init.constant_(m.weight, 1)
+            init.constant_(m.bias, 0)
         elif isinstance(m, nn.Linear):
-            init.normal(m.weight, std=1e-3)
-            if m.bias:
-                init.constant(m.bias, 0)
+            init.normal_(m.weight, std=1e-3)
+            if m.bias is not None:
+                init.constant_(m.bias, 0)
 
 
-_, term_width = os.popen('stty size', 'r').read().split()
-term_width = int(term_width)
+term_width = shutil.get_terminal_size(fallback=(80, 24)).columns
 
 TOTAL_BAR_LENGTH = 65.
 last_time = time.time()

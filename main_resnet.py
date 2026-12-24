@@ -2,16 +2,15 @@
 import torch
 import torch.nn as nn
 import torch.optim as optim
-import torch.nn.functional as F
-import torch.backends.cudnn as cudnn
 
 import torchvision
 import torchvision.transforms as transforms
 
 import os
 import argparse
+import numpy as np
 
-from models import *
+from models import ResNet18
 from utils import progress_bar, reproduc
 from torch.utils.tensorboard import SummaryWriter
 
@@ -22,16 +21,18 @@ parser.add_argument('--resume', '-r', action='store_true',
 parser.add_argument('--work_dir', default='./work_dirs', type=str, help='Directory to save data and log')
 parser.add_argument('--seed', default=0, type=int, help='Random seed')
 parser.add_argument('--act_fun', default='ReLU', type=str, help='Activation function')
-parser.add_argument('--angle_tan', default=0.84, type=int, help='tangent value of the half-apex angle')
+parser.add_argument(
+    '--angle_tan',
+    default=0.84,
+    type=float,
+    help='initial tangent value of the half-apex angle (default: 0.84 ≈ tan(40 deg))',
+)
 args = parser.parse_args()
 
 reproduc(args.seed)
 
-if not os.path.exists(args.work_dir):
-    os.makedirs(args.work_dir)
-if not os.path.isdir(args.work_dir + '/runs'):
-    os.mkdir(args.work_dir + '/runs')
-writer = SummaryWriter(args.work_dir + '/runs')
+os.makedirs(os.path.join(args.work_dir, 'runs'), exist_ok=True)
+writer = SummaryWriter(os.path.join(args.work_dir, 'runs'))
 
 device = 'cuda' if torch.cuda.is_available() else 'cpu'
 best_acc = 0  # best test accuracy
@@ -70,13 +71,13 @@ net = ResNet18(act_fun=args.act_fun, angle_tan=args.angle_tan)
 net = net.to(device)
 if device == 'cuda':
     net = torch.nn.DataParallel(net)
-    cudnn.benchmark = True
 
 if args.resume:
     # Load checkpoint.
     print('==> Resuming from checkpoint..')
-    assert os.path.isdir('checkpoint'), 'Error: no checkpoint directory found!'
-    checkpoint = torch.load('./checkpoint/ckpt.pth')
+    ckpt_path = os.path.join(args.work_dir, 'checkpoint', 'ckpt.pth')
+    assert os.path.isfile(ckpt_path), f'Error: no checkpoint found at {ckpt_path}!'
+    checkpoint = torch.load(ckpt_path)
     net.load_state_dict(checkpoint['net'])
     best_acc = checkpoint['acc']
     start_epoch = checkpoint['epoch']

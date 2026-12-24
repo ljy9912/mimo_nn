@@ -1,140 +1,145 @@
+import math
 import torch
-import numpy as np
 import torch.nn as nn
 
+
+def _project_onto_soc(
+    x: torch.Tensor,
+    angle_tan,
+    cone_dim: int,
+    dim: int = -1,
+) -> torch.Tensor:
+    """Orthogonal projection onto a `cone_dim`-dimensional second-order cone.
+
+    The cone axis is `(1 / sqrt(cone_dim)) * 1` and its half-apex angle `alpha`
+    satisfies `tan(alpha) = angle_tan > 0`.
+    """
+    dim = dim % x.ndim
+    x_perm = x.movedim(dim, -1) if dim != x.ndim - 1 else x
+
+    orig_feat_dim = x_perm.size(-1)
+    rem = orig_feat_dim % cone_dim
+    pad = (cone_dim - rem) % cone_dim
+    if pad > 0:
+        zeros = torch.zeros(
+            x_perm.shape[:-1] + (pad,),
+            dtype=x_perm.dtype,
+            device=x_perm.device,
+        )
+        x_padded = torch.cat([x_perm, zeros], dim=-1)
+    else:
+        x_padded = x_perm
+
+    grouped_shape = x_padded.shape[:-1] + (x_padded.size(-1) // cone_dim, cone_dim)
+    x_reshape = x_padded.reshape(grouped_shape)
+
+    inv_sqrt_d = 1.0 / math.sqrt(cone_dim)
+    s = inv_sqrt_d * torch.sum(x_reshape, dim=-1)
+    y = x_reshape - s.unsqueeze(-1) * inv_sqrt_d
+
+    # Gradient-safe Euclidean norm of y (avoids 0/0 NaN backward gradient at y == 0)
+    y_sq = torch.sum(y * y, dim=-1)
+    y_nonzero = y_sq > 0
+    y_norm = torch.where(
+        y_nonzero,
+        torch.sqrt(torch.where(y_nonzero, y_sq, torch.ones_like(y_sq))),
+        torch.zeros_like(y_sq),
+    )
+
+    if isinstance(angle_tan, torch.Tensor):
+        angle_tan = torch.clamp(angle_tan.to(device=x.device, dtype=x.dtype), min=1e-4)
+    else:
+        if angle_tan <= 0:
+            raise ValueError(f"angle_tan must be positive, got {angle_tan}")
+        angle_tan = float(angle_tan)
+
+    # Three mutually exclusive regions for orthogonal projection onto the SOC:
+    # 1) Inside the cone: ||y|| <= s * tan(alpha) -> identity
+    # 2) Boundary projection: -||y|| < s / tan(alpha) and s * tan(alpha) < ||y||
+    # 3) Inside the negative dual cone: s / tan(alpha) <= -||y|| -> 0
+    mask_boundary = torch.logical_and(
+        s / angle_tan > -y_norm,
+        s * angle_tan < y_norm,
+    ).unsqueeze(-1)
+    mask_inside = (y_norm <= s * angle_tan).unsqueeze(-1)
+
+    s1 = (s + y_norm * angle_tan) / (angle_tan ** 2 + 1.0)
+    coeff = (s1 / (y_norm + 1e-9)) * angle_tan
+    y1 = coeff.unsqueeze(-1) * y
+    x_boundary = s1.unsqueeze(-1) * inv_sqrt_d + y1
+
+    x_proj = torch.where(
+        mask_inside,
+        x_reshape,
+        torch.where(mask_boundary, x_boundary, torch.zeros_like(x_reshape)),
+    )
+
+    out = x_proj.reshape(x_padded.shape)
+    if pad > 0:
+        out = out[..., :-pad]
+    if dim != x.ndim - 1:
+        out = out.movedim(-1, dim)
+    return out
+
+
 class soc_with_angle(nn.Module):
-    def __init__(self, angle_tan=1.19, cone_dim=2):
-        '''
-        angle_tan: the tan value of the cone's half-apex angle (rad)
-        cone_dim: the dimension of the cone projection. We usually choose 2 or 3.
-        '''
+    def __init__(self, angle_tan=1.19, cone_dim=2, dim=-1):
+        """Fixed-angle second-order cone projection.
+
+        Args:
+            angle_tan: Tangent of the cone's half-apex angle (default: 1.19 ≈ tan(50 deg)).
+            cone_dim: Dimension of each cone projection group (e.g., 2 or 3).
+            dim: Feature dimension along which cone projection is applied.
+        """
         super().__init__()
+        if angle_tan <= 0:
+            raise ValueError(f"angle_tan must be positive, got {angle_tan}")
         self.cone_dim = cone_dim
-        self.angle_tan = angle_tan
+        self.angle_tan = float(angle_tan)
+        self.dim = dim
 
     def forward(self, x):
-        '''
-        x: input data, batch_size * (width * height) * feature_dimension. Please make sure that the feature dimension is at the last dimension.
-        '''
-        x_dim = len(x.shape)
-        if x.size(x_dim-1) % self.cone_dim == 0:
-            x_reshape = torch.clone(x)
-        else:
-            for dim in range(1, self.cone_dim):
-                if x.size(x_dim-1) % self.cone_dim == dim:
-                    x_reshape = torch.cat([x, torch.zeros(tuple(x.shape[0:-1]) + (self.cone_dim-dim,)).cuda()], dim=x_dim-1)
+        return _project_onto_soc(x, self.angle_tan, self.cone_dim, dim=self.dim)
 
-        x_reshape = x_reshape.contiguous().view(tuple([x.size(i) for i in range(x_dim-1)]) + (int(x_reshape.size(x_dim-1) / self.cone_dim), self.cone_dim))
-
-        s = 1 / np.sqrt(self.cone_dim) * torch.sum(x_reshape, dim=x_dim)
-        y = x_reshape - s.unsqueeze(x_dim).repeat_interleave(self.cone_dim, dim=x_dim) / np.sqrt(self.cone_dim)
-
-        angle_tan = self.angle_tan
-        y_norm = torch.linalg.norm(y, 2, dim=x_dim)
-        mask1 = torch.logical_and((s / angle_tan > -y_norm), (s * angle_tan < y_norm)).unsqueeze(x_dim).repeat_interleave(self.cone_dim, dim=x_dim)
-        mask2 = (y_norm <= s * angle_tan).unsqueeze(x_dim).repeat_interleave(self.cone_dim, dim=x_dim)
-        s1 = (s + y_norm * angle_tan) / (angle_tan ** 2 + 1)
-        coeff = s1 / (y_norm + 1e-9) * angle_tan
-        y1 = coeff.unsqueeze(x_dim).repeat_interleave(self.cone_dim, dim=x_dim) * y
-
-        x_result = s1.unsqueeze(x_dim).repeat_interleave(self.cone_dim, dim=x_dim) / np.sqrt(self.cone_dim) + y1
-        x_result2 = mask1 * x_result + mask2 * x_reshape
-
-        if x.size(x_dim-1) % self.cone_dim == 0:
-            return x_result2.contiguous().view(tuple([x.size(i) for i in range(x_dim)]))
-        else:
-            for dim in range(1, x_dim):
-                if x.size(x_dim-1) % self.cone_dim == dim:
-                    return x_result2.contiguous().view(tuple([x.size(i) for i in range(x_dim-1)]) + (x.size(x_dim-1)+self.cone_dim-dim,))[..., :-(self.cone_dim-dim)]
 
 class soc(nn.Module):
-    def __init__(self, angle_tan=1.19, cone_dim=2):
-        '''
-        angle_tan: the tan value of the cone's half-apex angle (rad)
-        cone_dim: the dimension of the cone projection. We usually choose 2 or 3.
-        '''
+    def __init__(self, angle_tan=1.19, cone_dim=2, dim=-1):
+        """Learnable-angle second-order cone projection (GeMU).
+
+        Args:
+            angle_tan: Initial tangent of the cone's half-apex angle (default: 1.19 ≈ tan(50 deg)).
+            cone_dim: Dimension of each cone projection group (e.g., 2 or 3).
+            dim: Feature dimension along which cone projection is applied.
+        """
         super().__init__()
+        if angle_tan <= 0:
+            raise ValueError(f"angle_tan must be positive, got {angle_tan}")
         self.cone_dim = cone_dim
-        self.angle_tan = nn.Parameter(torch.tensor([0.0])).cuda()
-        self.angle_tan_init = angle_tan
+        self.dim = dim
+        self.angle_tan = nn.Parameter(torch.tensor([float(angle_tan)], dtype=torch.float32))
 
     def forward(self, x):
-        '''
-        x: input data, batch_size * (width * height) * feature_dimension. Please make sure that the feature dimension is at the last dimension.
-        '''
-        x_dim = len(x.shape)
-        if x.size(x_dim-1) % self.cone_dim == 0:
-            x_reshape = torch.clone(x)
-        else:
-            for dim in range(1, self.cone_dim):
-                if x.size(x_dim-1) % self.cone_dim == dim:
-                    x_reshape = torch.cat([x, torch.zeros(tuple(x.shape[0:-1]) + (self.cone_dim-dim,)).cuda()], dim=x_dim-1)
+        return _project_onto_soc(x, self.angle_tan, self.cone_dim, dim=self.dim)
 
-        x_reshape = x_reshape.contiguous().view(tuple([x.size(i) for i in range(x_dim-1)]) + (int(x_reshape.size(x_dim-1) / self.cone_dim), self.cone_dim))
-
-        s = 1 / np.sqrt(self.cone_dim) * torch.sum(x_reshape, dim=x_dim)
-        y = x_reshape - s.unsqueeze(x_dim).repeat_interleave(self.cone_dim, dim=x_dim) / np.sqrt(self.cone_dim)
-
-        angle_tan = self.angle_tan
-        y_norm = torch.linalg.norm(y, 2, dim=x_dim)
-        mask1 = torch.logical_and((s / angle_tan > -y_norm), (s * angle_tan < y_norm)).unsqueeze(x_dim).repeat_interleave(self.cone_dim, dim=x_dim)
-        mask2 = (y_norm <= s * angle_tan).unsqueeze(x_dim).repeat_interleave(self.cone_dim, dim=x_dim)
-        s1 = (s + y_norm * angle_tan) / (angle_tan ** 2 + 1)
-        coeff = s1 / (y_norm + 1e-9) * angle_tan
-        y1 = coeff.unsqueeze(x_dim).repeat_interleave(self.cone_dim, dim=x_dim) * y
-
-        x_result = s1.unsqueeze(x_dim).repeat_interleave(self.cone_dim, dim=x_dim) / np.sqrt(self.cone_dim) + y1
-        x_result2 = mask1 * x_result + mask2 * x_reshape
-
-        if x.size(x_dim-1) % self.cone_dim == 0:
-            return x_result2.contiguous().view(tuple([x.size(i) for i in range(x_dim)]))
-        else:
-            for dim in range(1, x_dim):
-                if x.size(x_dim-1) % self.cone_dim == dim:
-                    return x_result2.contiguous().view(tuple([x.size(i) for i in range(x_dim-1)]) + (x.size(x_dim-1)+self.cone_dim-dim,))[..., :-(self.cone_dim-dim)]
 
 class soc_leaky(nn.Module):
-    def __init__(self, angle_tan=1.19, cone_dim=2):
-        '''
-        angle_tan: the tan value of the cone's half-apex angle (rad)
-        cone_dim: the dimension of the cone projection. We usually choose 2 or 3.
-        '''
+    def __init__(self, angle_tan=1.19, cone_dim=2, dim=-1, negative_slope=0.01):
+        """Leaky learnable-angle second-order cone projection (Leaky GeMU).
+
+        Args:
+            angle_tan: Initial tangent of the cone's half-apex angle (default: 1.19 ≈ tan(50 deg)).
+            cone_dim: Dimension of each cone projection group (e.g., 2 or 3).
+            dim: Feature dimension along which cone projection is applied.
+            negative_slope: Leaky residual weight (default: 0.01, analogous to LeakyReLU).
+        """
         super().__init__()
+        if angle_tan <= 0:
+            raise ValueError(f"angle_tan must be positive, got {angle_tan}")
         self.cone_dim = cone_dim
-        self.angle_tan = nn.Parameter(torch.tensor([0.0]))
-        self.angle_tan_init = angle_tan
+        self.dim = dim
+        self.negative_slope = float(negative_slope)
+        self.angle_tan = nn.Parameter(torch.tensor([float(angle_tan)], dtype=torch.float32))
 
     def forward(self, x):
-        '''
-        x: input data, batch_size * (width * height) * feature_dimension. Please make sure that the feature dimension is at the last dimension.
-        '''
-        x_dim = len(x.shape)
-        if x.size(x_dim-1) % self.cone_dim == 0:
-            x_reshape = torch.clone(x)
-        else:
-            for dim in range(1, self.cone_dim):
-                if x.size(x_dim-1) % self.cone_dim == dim:
-                    x_reshape = torch.cat([x, torch.zeros(tuple(x.shape[0:-1]) + (self.cone_dim-dim,)).cuda()], dim=x_dim-1)
-
-        x_reshape = x_reshape.contiguous().view(tuple([x.size(i) for i in range(x_dim-1)]) + (int(x_reshape.size(x_dim-1) / self.cone_dim), self.cone_dim))
-
-        s = 1 / np.sqrt(self.cone_dim) * torch.sum(x_reshape, dim=x_dim)
-        y = x_reshape - s.unsqueeze(x_dim).repeat_interleave(self.cone_dim, dim=x_dim) / np.sqrt(self.cone_dim)
-
-        angle_tan = self.angle_tan
-        y_norm = torch.linalg.norm(y, 2, dim=x_dim)
-        mask1 = torch.logical_and((s / angle_tan > -y_norm), (s * angle_tan < y_norm)).unsqueeze(x_dim).repeat_interleave(self.cone_dim, dim=x_dim)
-        mask2 = (y_norm <= s * angle_tan).unsqueeze(x_dim).repeat_interleave(self.cone_dim, dim=x_dim)
-        s1 = (s + y_norm * angle_tan) / (angle_tan ** 2 + 1)
-        coeff = s1 / (y_norm + 1e-9) * angle_tan
-        y1 = coeff.unsqueeze(x_dim).repeat_interleave(self.cone_dim, dim=x_dim) * y
-
-        x_result = s1.unsqueeze(x_dim).repeat_interleave(self.cone_dim, dim=x_dim) / np.sqrt(self.cone_dim) + y1
-        x_result2 = mask1 * x_result + mask2 * x_reshape
-
-        if x.size(x_dim-1) % self.cone_dim == 0:
-            return x_result2.contiguous().view(tuple([x.size(i) for i in range(x_dim)])) * 0.99 + 0.01 * x
-        else:
-            for dim in range(1, x_dim):
-                if x.size(x_dim-1) % self.cone_dim == dim:
-                    return x_result2.contiguous().view(tuple([x.size(i) for i in range(x_dim-1)]) + (x.size(x_dim-1)+self.cone_dim-dim,))[..., :-(self.cone_dim-dim)] * 0.99 + 0.01 * x
+        proj = _project_onto_soc(x, self.angle_tan, self.cone_dim, dim=self.dim)
+        return (1.0 - self.negative_slope) * proj + self.negative_slope * x

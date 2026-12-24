@@ -12,17 +12,14 @@ parser.add_argument('--fun', type=str, default='ReLU', help='Function to be appr
 parser.add_argument('--seed', type=int, default=0, help='Seed for the code')
 args = parser.parse_args()
 work_dir = args.work_dir
-if not os.path.exists(args.work_dir):
-    os.makedirs(args.work_dir)
-if not os.path.isdir(f'{work_dir}/data'):
-    os.mkdir(f'{work_dir}/data')
+os.makedirs(f'{work_dir}/data', exist_ok=True)
 reproduc(args.seed)
 
-# Initialize arrays to store data
+# Target 2D cone half-apex angle: pi/3 (60 deg), as specified in Section 4.1
 angle = np.pi / 3
+angle_tan = np.tan(angle)
 data_num = 50000
 input_data = np.zeros((data_num, 2))
-output_data = np.zeros((data_num, 1))
 
 # Generate random input data
 input_data[:, 0] = np.random.uniform(-10, 10, data_num)
@@ -33,10 +30,11 @@ if args.fun == 'ReLU':
 elif args.fun == 'LeakyReLU':
     fun = nn.LeakyReLU()
 elif args.fun == 'soc_2dim':
-    fun = soc_with_angle(angle)
+    fun = soc_with_angle(angle_tan=angle_tan, cone_dim=2)
 else:
     raise ValueError("Function chosen not implemented! Please choose within ReLU, LeakyReLU and soc_2dim.")
 
+# Fixed normalized 2x2 transformation matrices for f(x) = A2 * fun(A1 * x)
 A1 = torch.from_numpy(np.array([[0.9016, 0.1787], [0.0437, 0.5363]]))
 A1 /= torch.linalg.norm(A1, 2)
 A2 = torch.from_numpy(np.array([[0.5426, 0.4668], [0.4043, 0.9253]]))
